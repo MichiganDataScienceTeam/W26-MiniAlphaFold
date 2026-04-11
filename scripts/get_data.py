@@ -3,11 +3,15 @@ import json
 import os
 from botocore import UNSIGNED
 from botocore.config import Config
+import zipfile
+import fsspec
 
 s3 = boto3.client('s3', config=Config(signature_version=UNSIGNED))
 BUCKET = 'openfold'
 BASE_DIR = './data'
 LOCAL_DIR = os.path.join(BASE_DIR, 'msa_5000')
+MMCIF_DIR = os.path.join(BASE_DIR, 'mmcif_5000')
+os.makedirs(MMCIF_DIR, exist_ok=True)
 METADATA_PATH = 'chain_data_cache.json'
 CACHE_KEY = 'data_caches/chain_data_cache.json'
 
@@ -25,56 +29,78 @@ if not os.path.exists(METADATA_PATH):
 with open(METADATA_PATH, 'r') as f:
     cache = json.load(f)
 
-small_chains = []
+pdb_to_chains = {}
+for chain_id in cache:
+    pdb_id = chain_id.split('_')[0]
+    pdb_to_chains.setdefault(pdb_id, []).append(chain_id)
+
+single_chain_pdbs = {pdb_id for pdb_id, chains in pdb_to_chains.items() if len(chains) == 1}
+
+filtered_chains = []
 for chain_id, info in cache.items():
+    pdb_id = chain_id.split('_')[0]
     sequence = info.get('seq', "")
     length = len(sequence)
-    
-    if 50 <= length <= 150 and info.get('resolution', 99) < 3.0:
-        small_chains.append(chain_id)
+    if (
+        pdb_id in single_chain_pdbs
+        and 50 <= length <= 200
+        and info.get('resolution', 99) < 3.0
+    ):
+        filtered_chains.append(chain_id)
 
-print(f"Found {len(small_chains)} small proteins. Starting targeted download...")
+selected_chains = filtered_chains
 
 downloaded_paths = []
 current_count = 0
 
-for chain_id in small_chains:
-    if current_count >= 5000:
-        break
+fs = fsspec.filesystem('s3', anon=True)
+with fs.open(f's3://{BUCKET}/pdb_mmcif.zip', 'rb') as fzip:
+    with zipfile.ZipFile(fzip) as zf:
+        all_entries = zf.namelist()
+        def find_cif(chain_id):
+            pdbid = chain_id.split('_')[0]
+            candidates = [f"{chain_id}.cif", f"{pdbid}.cif"]
+            for entry in all_entries:
+                if os.path.basename(entry) in candidates:
+                    return entry
+            return None
 
-    local_path = os.path.normpath(os.path.join(LOCAL_DIR, f"{chain_id}.a3m"))
-    
-    if os.path.exists(local_path):
-        downloaded_paths.append(local_path)
-        current_count += 1
-        continue
+        skipped_msa = 0
+        skipped_mmcif = 0
+        idx = 0
+        for chain_id in selected_chains:
+            if len(downloaded_paths) >= 5000:
+                break
+            local_path = os.path.normpath(os.path.join(LOCAL_DIR, f"{chain_id}.a3m"))
+            found = False
+            for hits_type in ["bfd_uniclust_hits.a3m", "uniref90_hits.a3m"]:
+                s3_key = f"pdb/{chain_id}/a3m/{hits_type}"
+                try:
+                    s3.download_file(BUCKET, s3_key, local_path)
+                    found = True
+                    break
+                except Exception:
+                    continue
+            if not found:
+                skipped_msa += 1
+                continue
+            cif_entry = find_cif(chain_id)
+            if not cif_entry:
+                skipped_mmcif += 1
+                continue
+            data = zf.read(cif_entry)
+            with open(os.path.join(MMCIF_DIR, f"{chain_id}.cif"), 'wb') as out:
+                out.write(data)
+            downloaded_paths.append(local_path)
+            if len(downloaded_paths) % 100 == 0:
+                print(f"Downloaded {len(downloaded_paths)}/5000 paired...")
+            idx += 1
+        print(f"Skipped {skipped_msa} chains due to missing MSA, {skipped_mmcif} due to missing mmCIF.")
 
-    found = False
-    for hits_type in ["bfd_uniclust_hits.a3m", "uniref90_hits.a3m"]:
-        s3_key = f"pdb/{chain_id}/a3m/{hits_type}"
-        try:
-            s3.download_file(BUCKET, s3_key, local_path)
-            found = True
-            break
-        except Exception:
-            continue
-
-    if found:
-        downloaded_paths.append(local_path)
-        current_count += 1
-        
-        if current_count == 1000:
-            manifest_1k = os.path.join(BASE_DIR, 'train_1000.txt')
-            with open(manifest_1k, 'w') as f:
-                f.write('\n'.join(downloaded_paths))
-            print(f"\n[!] Milestone: 1000 files reached. Created {manifest_1k}")
-
-        if current_count % 100 == 0:
-            print(f"Downloaded {current_count}/5000...")
 
 manifest_5k = os.path.join(BASE_DIR, 'train_5000.txt')
 with open(manifest_5k, 'w') as f:
     f.write('\n'.join(downloaded_paths))
-
-print(f"\nSuccess! {current_count} A3M files available in {LOCAL_DIR}")
-print(f"Manifests created: train_1000.txt, train_5000.txt")
+print(f"\n[!] Created {manifest_5k}")
+print(f"\nSuccess! {len(downloaded_paths)} paired A3M/mmCIF files available in {LOCAL_DIR} and {MMCIF_DIR}")
+print(f"Manifest created: train_5000.txt")
