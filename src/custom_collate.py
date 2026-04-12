@@ -3,7 +3,7 @@ import torch
 import numpy as np
 
 
-_PADDING_SCHEMA: dict[str, tuple[int, float]] = {
+_PADDING_SCHEMA = {
     # MSA cluster features
     "msa_feat":             (1, 0.0),
     # Extra MSA features
@@ -21,13 +21,13 @@ _PADDING_SCHEMA: dict[str, tuple[int, float]] = {
 # Axes that are variable across samples in addition to the residue axis
 # are padded to the per-batch max BEFORE the residue axis is padded
 # ie Key -> axis index that may vary
-_EXTRA_VARIABLE_AXES: dict[str, tuple[int, float]] = {
+_EXTRA_VARIABLE_AXES = {
     "msa_feat":       (0, 0.0),   # N_clust axis
     "extra_msa_feat": (0, 0.0),   # N_extra axis
 }
 
 
-def _pad_tensor(v: torch.Tensor, res_axis: int, target_len: int, pad_value: float) -> torch.Tensor:
+def _pad_tensor(v, res_axis, target_len, pad_value):
     """Creates pads the tensors according to the above schema"""
     pad_len = target_len - v.shape[res_axis]
     if pad_len == 0:
@@ -39,15 +39,18 @@ def _pad_tensor(v: torch.Tensor, res_axis: int, target_len: int, pad_value: floa
     return torch.nn.functional.pad(v, pad_spec, value=pad_value)
 
 
-def custom_collate(batch: list[dict]) -> dict:
+def custom_collate(batch):
     """
     Collate a list of sample dicts into a batched dict for batch training
     """
-    collated: dict = {}
+    if len(batch) == 0:
+        raise ValueError("[custom_collate] Empty batch!")
+    
+    collated = {}
     keys = list(batch[0].keys())
 
     max_n_res = 0
-    max_extra_axes: dict[str, int] = {}   # key -> max size along extra axis
+    max_extra_axes = {}   # key -> max size along extra axis
 
     for key, (res_axis, _) in _PADDING_SCHEMA.items():
         if key not in keys:
@@ -62,6 +65,9 @@ def custom_collate(batch: list[dict]) -> dict:
             max_extra = max(sample[key].shape[extra_axis] for sample in batch
                             if hasattr(sample[key], "shape"))
             max_extra_axes[key] = max_extra
+
+    if max_n_res == 0:
+        raise ValueError(f"[custom_collate] All samples have 0 residues! Batch: {[s.get('chain_id', '?') for s in batch]}")
 
     schema_keys_present = set()
     for key, (res_axis, pad_value) in _PADDING_SCHEMA.items():
