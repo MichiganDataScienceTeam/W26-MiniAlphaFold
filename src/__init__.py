@@ -17,9 +17,11 @@ from .msa_stack import (
 from .pair_stack import TriangleMultiplication, TriangleAttention, PairStack, PairTransition
 from .dropout import SharedDropout, DropoutRowwise, DropoutColumnwise
 from .prediction_head import MLMPredictionHead
+from .distogram_head import DistogramHead
 from .feature_extraction import create_features_from_a3m, apply_column_mask
 from .model_utils import (
     build_model,
+    build_distogram_head,
     set_model_device,
     set_model_mode,
     get_all_parameters,
@@ -28,6 +30,7 @@ from .model_utils import (
     read_manifest,
     load_checkpoint,
     save_checkpoint,
+    compute_pairwise_distances,
     MODEL_CONFIG,
 )
 
@@ -51,9 +54,11 @@ __all__ = [
     'DropoutRowwise',
     'DropoutColumnwise',
     'MLMPredictionHead',
+    'DistogramHead',
     'create_features_from_a3m',
     'apply_column_mask',
     'build_model',
+    'build_distogram_head',
     'set_model_device',
     'set_model_mode',
     'get_all_parameters',
@@ -62,6 +67,7 @@ __all__ = [
     'read_manifest',
     'load_checkpoint',
     'save_checkpoint',
+    'compute_pairwise_distances',
     'MODEL_CONFIG',
 ]
 

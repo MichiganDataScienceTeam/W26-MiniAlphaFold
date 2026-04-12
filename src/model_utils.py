@@ -10,8 +10,9 @@ from . import (
     ExtraMsaStack,
     ExtraMsaEmbedder,
     EvoformerStack,
-    MLMPredictionHead,
 )
+from .structure_module import StructureModule
+from .distogram_head import DistogramHead
 
 
 # Model architecture configuration
@@ -24,13 +25,22 @@ MODEL_CONFIG = {
     "num_blocks": 2,      # Number of Evoformer/ExtraMsaStack blocks
 }
 
+MODEL_CONFIG_SMALL = {
+    "c_m": 64,
+    "c_z": 16,
+    "c_e": 64,
+    "f_e": 25,
+    "tf_dim": 21,
+    "num_blocks": 1,
+}
+
 
 def build_model(config=None):
     """
-    Build all model components with consistent configuration.
+    Build all model components for structure prediction.
     
     Input: config (dict, optional) - override default MODEL_CONFIG
-    Output: (embedder, extra_embedder, stack, evoformer, head)
+    Output: (embedder, extra_embedder, stack, evoformer, structure_module)
     """
     if config is None:
         config = MODEL_CONFIG
@@ -39,9 +49,43 @@ def build_model(config=None):
     extra_embedder = ExtraMsaEmbedder(f_e=config["f_e"], c_e=config["c_e"])
     stack = ExtraMsaStack(c_e=config["c_e"], c_z=config["c_z"], num_blocks=config["num_blocks"])
     evoformer = EvoformerStack(c_m=config["c_m"], c_z=config["c_z"], num_blocks=config["num_blocks"])
-    head = MLMPredictionHead(c_m=config["c_m"])
+    structure_module = StructureModule(c_s=config["c_m"], c_z=config["c_z"])
+    return embedder, extra_embedder, stack, evoformer, structure_module
+
+
+def build_distogram_head(config=None, num_distance_bins=64):
+    """
+    Build distogram (distance prediction) head as alternative to structure module.
     
-    return embedder, extra_embedder, stack, evoformer, head
+    Input: config (dict, optional), num_distance_bins (int)
+    Output: (embedder, extra_embedder, stack, evoformer, distogram_head)
+    """
+    if config is None:
+        config = MODEL_CONFIG
+    
+    embedder = InputEmbedder(c_m=config["c_m"], c_z=config["c_z"], tf_dim=config["tf_dim"])
+    extra_embedder = ExtraMsaEmbedder(f_e=config["f_e"], c_e=config["c_e"])
+    stack = ExtraMsaStack(c_e=config["c_e"], c_z=config["c_z"], num_blocks=config["num_blocks"])
+    evoformer = EvoformerStack(c_m=config["c_m"], c_z=config["c_z"], num_blocks=config["num_blocks"])
+    distogram_head = DistogramHead(c_z=config["c_z"], num_distance_bins=num_distance_bins)
+    return embedder, extra_embedder, stack, evoformer, distogram_head
+
+
+def compute_pairwise_distances(backbone_coords: torch.Tensor) -> torch.Tensor:
+    """
+    Compute pairwise C-alpha distances from backbone coordinates.
+    
+    Input: backbone_coords (B, N_res, 4, 3) with [N, CA, C, O]
+    Output: distances (B, N_res, N_res) pairwise CA-CA distances in Ångströms
+    """
+    # Extract CA atoms (index 1)
+    ca_coords = backbone_coords[:, :, 1, :]  # (B, N_res, 3)
+    
+    # Compute pairwise distances
+    diff = ca_coords.unsqueeze(2) - ca_coords.unsqueeze(1)  # (B, N_res, N_res, 3)
+    distances = torch.linalg.norm(diff, dim=-1)  # (B, N_res, N_res)
+    
+    return distances
 
 
 def set_model_device(models, device):
@@ -87,19 +131,31 @@ def get_all_parameters(embedder, extra_embedder, stack, evoformer, head):
     )
 
 
-def run_forward_pass(batch, embedder, extra_embedder, stack, evoformer, head):
+def run_forward_pass(batch, embedder, extra_embedder, stack, evoformer, structure_module):
     """
-    Run forward pass through the entire model pipeline.
+    Run forward pass through the structure prediction pipeline.
     
-    Input: batch (dict), embedder, extra_embedder, stack, evoformer, head (nn.Modules)
-    Output: logits (N_seq, N_res, 23)
+    Input: batch (dict), embedder, extra_embedder, stack, evoformer, structure_module (nn.Modules)
+    Output: structure outputs dict
     """
     m_rep, z = embedder(batch)
     e = extra_embedder(batch)
     z = stack(e, z)
     m_rep, z = evoformer(m_rep, z)
-    logits = head(m_rep)
-    return logits
+
+    s = m_rep[:, 0, :, :]   # (B, N_res, c_m)
+
+    # Unknown residues (X, index 20) have no defined rigid-body geometry, so we:
+    #   1. Track which residues are unknown so we can exclude them from the loss
+    #   2. Substitute ALA (index 0) as a dummy so the geometry code doesn't crash
+    #      their coordinates will be wrong but they're masked out of the loss anyway.
+    aatype_indices = batch["aatype"].argmax(dim=-1).long() 
+    unknown_mask = aatype_indices >= 20                       # True where residue is X
+    F = aatype_indices.clamp(max=19)                          
+    # Store on batch so ca_loss can access it
+    batch["unknown_mask"] = unknown_mask
+
+    return structure_module(s, z, F)
 
 
 def batch_to_device(batch, device):
